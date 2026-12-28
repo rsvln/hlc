@@ -21,8 +21,40 @@ public class WindowsPowerService : IPowerService, IDisposable
     private readonly PowerScheduler _scheduler;
 
     // Windows API imports
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern int WTSGetActiveConsoleSessionId();
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SessionInfo
+    {
+        public int Id;
+        public IntPtr StationName;
+        public int State;
+    }
+
+    [DllImport("wtsapi32.dll", EntryPoint = "WTSEnumerateSessionsW", SetLastError = true)]
+    private static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version,
+        out IntPtr sessions, out int count);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr memory);
+
+    private static int ActiveSession()
+    {
+        if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out var sessions, out var count))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            var selected = NoActiveSession;
+            for (var i = 0; i < count; i++)
+            {
+                var session = Marshal.PtrToStructure<SessionInfo>(sessions + i * Marshal.SizeOf<SessionInfo>());
+                if (session.Id <= 0 || session.State != 0) continue; // WTSActive
+                if (selected != NoActiveSession)
+                    throw new InvalidOperationException("Multiple active sessions. Cannot choose a dialog recipient.");
+                selected = session.Id;
+            }
+            return selected;
+        }
+        finally { WTSFreeMemory(sessions); }
+    }
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool CreateProcessAsUser(
@@ -65,7 +97,7 @@ public class WindowsPowerService : IPowerService, IDisposable
 
     private const uint GENERIC_ALL_ACCESS = 0x10000000;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
-    private const int NoActiveSession = -1; // WTSGetActiveConsoleSessionId возвращает 0xFFFFFFFF
+    private const int NoActiveSession = -1;
 
     public WindowsPowerService(ILogger<WindowsPowerService> logger)
     {
@@ -225,10 +257,10 @@ public class WindowsPowerService : IPowerService, IDisposable
 
     private bool StartProcessInUserSession(string applicationPath, string arguments)
     {
-        int sessionId = WTSGetActiveConsoleSessionId();
+        int sessionId = ActiveSession();
         if (sessionId == NoActiveSession)
         {
-            _logger.LogWarning("No active console session found");
+            _logger.LogWarning("No active user session found");
             return false;
         }
 

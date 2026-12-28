@@ -154,9 +154,11 @@ public class ProfileEngine : BackgroundService
                 // Не знаем температуру — крутим на полную, а не оставляем как было
                 if (state.MissingSensorCount >= SensorMissingThreshold)
                 {
-                    if (state.LastSpeed != CurveCalculator.FailsafeSpeed &&
+                    var failsafeReapplyDue = _reapplyInterval > TimeSpan.Zero && now - state.LastApplied >= _reapplyInterval;
+                    if ((state.LastSpeed != CurveCalculator.FailsafeSpeed || failsafeReapplyDue) &&
                         _hardwareMonitor.SetFanSpeed(profile.FanControllerId, CurveCalculator.FailsafeSpeed))
                     {
+                        state.LastApplied = now;
                         state.LastSpeed = CurveCalculator.FailsafeSpeed;
                         state.LastTemperature = null;
                     }

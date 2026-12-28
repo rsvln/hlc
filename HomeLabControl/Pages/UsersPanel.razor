@@ -146,11 +146,11 @@
                         <div class="mb-2">
                             <div class="form-label small mb-1">Hosts</div>
                             <div class="form-check">
-                                <input class="form-check-input" type="checkbox" id="allhosts" checked="@(edit.Hosts.Count == 0)"
-                                       @onchange="e => { if ((bool)(e.Value ?? false)) edit.Hosts.Clear(); else edit.Hosts = AllHostNames().ToList(); }" />
+                                <input class="form-check-input" type="checkbox" id="allhosts" checked="@allHostsSelected"
+                                       @onchange="ToggleAllHosts" />
                                 <label class="form-check-label" for="allhosts">All hosts (including added later)</label>
                             </div>
-                            @if (edit.Hosts.Count > 0)
+                            @if (!allHostsSelected)
                             {
                                 <div class="d-flex flex-wrap gap-3 mt-1 ms-3">
                                     @foreach (var hostName in AllHostNames())
@@ -191,6 +191,14 @@
     private bool isNew;
     private string password = "";
     private string? editError;
+    private bool allHostsSelected;
+
+    private void ToggleAllHosts(ChangeEventArgs e)
+    {
+        allHostsSelected = e.Value is true;
+        edit!.Hosts = allHostsSelected ? new() : AllHostNames().ToList();
+        editError = null;
+    }
     private string? message;
     private bool messageIsError;
 
@@ -225,6 +233,7 @@
     {
         if (on)
         {
+            editError = null;
             if (!edit!.Hosts.Contains(hostName))
                 edit.Hosts.Add(hostName);
         }
@@ -241,6 +250,7 @@
     {
         isNew = true;
         edit = new HlcUser();
+        allHostsSelected = true;
         password = "";
         editError = null;
     }
@@ -248,6 +258,7 @@
     private void OpenEdit(HlcUser user)
     {
         isNew = false;
+        allHostsSelected = user.Hosts.Count == 0;
         edit = user;   // GetUsers() отдаёт копии — правим копию, сохраняем явно
         password = "";
         editError = null;
@@ -260,8 +271,11 @@
 
         try
         {
-            if (!edit!.Admin && edit.Hosts.Count == 0 && editError?.StartsWith("Select at least") == true)
+            if (!edit!.Admin && !allHostsSelected && edit.Hosts.Count == 0)
+            {
+                editError = "Select at least one host or tick \"All hosts\"";
                 return;
+            }
 
             if (isNew)
             {

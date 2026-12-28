@@ -1,5 +1,7 @@
 using HomeLabControl.Models;
 using HomeLabControl.Services;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace HomeLabControl.Tests;
@@ -7,6 +9,47 @@ namespace HomeLabControl.Tests;
 /// <summary>Правки конфига из UI не должны терять комментарии и должны давать ровно новый конфиг.</summary>
 public class ConfigPatchTests
 {
+    [Fact]
+    public async Task StaleYamlCannotOverwriteNewerChanges()
+    {
+        var dir = Directory.CreateTempSubdirectory("hlc-editor-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "HomeLabControl.yaml");
+            await File.WriteAllTextAsync(path, Handwritten);
+            var cfg = new ConfigurationManager { ["AppConfigPath"] = path };
+            using var service = new HlcConfigService(cfg, NullLogger<HlcConfigService>.Instance);
+            var loaded = service.ReadRawYaml();
+            var newer = loaded + "\n# newer\n";
+            await service.SaveRawYamlAsync(newer, loaded);
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.SaveRawYamlAsync(loaded, loaded));
+            Assert.Contains("changed on disk", error.Message);
+            Assert.Equal(newer, await File.ReadAllTextAsync(path));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void UnreadableAutomationHistoryIsPreserved()
+    {
+        var dir = Directory.CreateTempSubdirectory("hlc-history-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "HomeLabControl.yaml");
+            File.WriteAllText(path, Handwritten);
+            var cfg = new ConfigurationManager { ["AppConfigPath"] = path };
+            using var service = new HlcConfigService(cfg, NullLogger<HlcConfigService>.Instance);
+            var historyPath = Path.Combine(dir.FullName, "automation-history.json");
+            File.WriteAllText(historyPath, "{broken");
+            var history = new AutomationHistoryService(service, NullLogger<AutomationHistoryService>.Instance);
+            history.Add(new AutomationRun { TaskName = "demo" });
+            Assert.Equal("{broken", File.ReadAllText(historyPath));
+            Assert.NotNull(history.GetLast("demo"));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     private static readonly string Sample = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sample.yaml"));
 
     private const string Handwritten = """

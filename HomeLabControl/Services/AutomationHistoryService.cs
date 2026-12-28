@@ -14,6 +14,7 @@ public class AutomationHistoryService
     private readonly string _path;
     private readonly ILogger<AutomationHistoryService> _logger;
     private readonly object _lock = new();
+    private bool _loadFailed;
     private Dictionary<string, List<AutomationRun>> _history = new();
 
     public AutomationHistoryService(HlcConfigService configService, ILogger<AutomationHistoryService> logger)
@@ -63,17 +64,21 @@ public class AutomationHistoryService
     {
         try
         {
-            if (File.Exists(_path))
-                _history = JsonSerializer.Deserialize<Dictionary<string, List<AutomationRun>>>(File.ReadAllText(_path)) ?? new();
+            _history = JsonSerializer.Deserialize<Dictionary<string, List<AutomationRun>>>(File.ReadAllText(_path))
+                ?? throw new JsonException("Missing history object");
         }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to read automation history {Path}", _path);
+            _loadFailed = true;
+            _logger.LogWarning(ex, "Failed to read automation history {Path}. New runs will be held in memory until restart", _path);
         }
     }
 
     private void Save()
     {
+        if (_loadFailed) return;
         try
         {
             var tmp = _path + ".tmp";

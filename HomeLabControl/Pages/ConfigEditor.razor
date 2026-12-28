@@ -98,6 +98,7 @@ else
     private string tab = "agents";
 
     private string yamlContent = "";
+    private string? loadedYaml;
     private string? error;
     private string? info;
     private bool saving;
@@ -168,7 +169,7 @@ else
     {
         try
         {
-            yamlContent = ConfigService.ReadRawYaml();
+            loadedYaml = yamlContent = ConfigService.ReadRawYaml();
             error = null;
             info = null;
             externalChange = false;
@@ -198,7 +199,11 @@ else
             await PullEditorText();
 
             ownSave = true;
-            await ConfigService.SaveRawYamlAsync(yamlContent);
+            if (loadedYaml == null)
+                throw new InvalidOperationException("Load the current configuration before saving.");
+            var submitted = yamlContent;
+            await ConfigService.SaveRawYamlAsync(submitted, loadedYaml);
+            loadedYaml = submitted;
             await Auth.AuditAsync("config.save", "HomeLabControl.yaml");
             externalChange = false;
             info = $"Saved: {ConfigService.GetHosts().Count} hosts";
@@ -220,15 +225,14 @@ else
         if (ownSave)
             return;
 
-        // Деплой из вкладки Agents тоже меняет файл — в редакторе может быть старая версия
-        if (tab != "yaml")
+        _ = InvokeAsync(() =>
         {
-            yamlContent = ConfigService.ReadRawYaml();
-            return;
-        }
-
-        externalChange = true;
-        InvokeAsync(StateHasChanged);
+            if (tab != "yaml" && yamlContent == loadedYaml)
+                LoadFromDisk();
+            else
+                externalChange = true;
+            StateHasChanged();
+        });
     }
 
     public async ValueTask DisposeAsync()

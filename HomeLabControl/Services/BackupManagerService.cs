@@ -7,6 +7,13 @@ namespace HomeLabControl.Services
 {
     public class BackupManagerService
     {
+        private static void RunChecked(SshClient client, string command)
+        {
+            using var result = client.RunCommand(command);
+            if (result.ExitStatus != 0)
+                throw new InvalidOperationException($"Remote backup setup failed (exit {result.ExitStatus})");
+        }
+
         private readonly ILogger<BackupManagerService> _logger;
         private readonly HlcConfigService _configService;
         private readonly BackupHistoryService _history;
@@ -601,7 +608,7 @@ namespace HomeLabControl.Services
                 await Task.Run(() => client.Connect());
 
                 var cmd = $"mkdir -p ~/.ssh && echo {ShellQuote(hostPublicKey)} >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys";
-                await Task.Run(() => client.RunCommand(cmd));
+                await Task.Run(() => RunChecked(client, cmd));
 
                 client.Disconnect();
             }
@@ -630,7 +637,7 @@ namespace HomeLabControl.Services
                     await Task.Run(() => client.Connect());
 
                     var cmd = $"mkdir -p ~/.ssh && echo {ShellQuote(storagePublicKey)} >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys";
-                    await Task.Run(() => client.RunCommand(cmd));
+                    await Task.Run(() => RunChecked(client, cmd));
 
                     client.Disconnect();
                 }
@@ -658,7 +665,7 @@ namespace HomeLabControl.Services
                     await Task.Run(() => client.Connect());
 
                     var cmd = $"chmod 600 {ShellQuote("/root/.ssh/" + Path.GetFileName(storage.SshKeyPath))}";
-                    await Task.Run(() => client.RunCommand(cmd));
+                    await Task.Run(() => RunChecked(client, cmd));
 
                     client.Disconnect();
                 }
@@ -695,7 +702,7 @@ namespace HomeLabControl.Services
                 await Task.Run(() => client.Connect());
 
                 var cmd = $"mkdir -p ~/.ssh && echo {ShellQuote(storagePublicKey)} >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys";
-                await Task.Run(() => client.RunCommand(cmd));
+                await Task.Run(() => RunChecked(client, cmd));
 
                 client.Disconnect();
             }
@@ -719,7 +726,7 @@ namespace HomeLabControl.Services
                 await Task.Run(() => client.Connect());
 
                 var cmd = $"mkdir -p ~/.ssh && echo {ShellQuote(hostPublicKey)} >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys";
-                await Task.Run(() => client.RunCommand(cmd));
+                await Task.Run(() => RunChecked(client, cmd));
 
                 client.Disconnect();
             }
@@ -742,7 +749,7 @@ namespace HomeLabControl.Services
                 using (var client = new SshClient(storageAuthConnectionInfo))
                 {
                     await Task.Run(() => client.Connect());
-                    await Task.Run(() => client.RunCommand($"mkdir -p {ShellQuote(storage.RemotePath + "/.ssh")}"));
+                    await Task.Run(() => RunChecked(client, $"mkdir -p {ShellQuote(storage.RemotePath + "/.ssh")}"));
                     client.Disconnect();
                 }
 
@@ -756,7 +763,7 @@ namespace HomeLabControl.Services
                 await Task.Run(() => client.Connect());
 
                 var cmd = $"chmod 600 {ShellQuote(storage.RemotePath + "/.ssh/" + Path.GetFileName(host.SshKey))}";
-                await Task.Run(() => client.RunCommand(cmd));
+                await Task.Run(() => RunChecked(client, cmd));
 
                 client.Disconnect();
             }

@@ -82,6 +82,9 @@ public class CurveCalculator
 
     private int CalculateSpline(double temp, List<CurvePoint> points)
     {
+        if (!double.IsFinite(temp) || points.Any(p => !double.IsFinite(p.Temperature)) ||
+            points.Select(p => p.Temperature).Distinct().Count() != points.Count)
+            return FailsafeSpeed;
         if (points.Count < 3)
             return CalculateLinear(temp, points);
 
@@ -98,6 +101,7 @@ public class CurveCalculator
 
         var spline = CubicSpline.InterpolateNatural(temps, speeds);
         var result = spline.Interpolate(temp);
+        if (!double.IsFinite(result)) return FailsafeSpeed;
 
         return (int)Math.Round(Math.Clamp(result, 0, 100));
     }

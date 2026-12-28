@@ -25,6 +25,15 @@ public class CurveCalculatorTests
         => Assert.Equal(expected, _calc.CalculateSpeed(temp, Profile(CurveType.Linear, (70, 100), (40, 30))));
 
     [Fact]
+    public void SplineDuplicateTemperaturesUseFailsafe()
+    {
+        var duplicate = Profile(CurveType.Spline, (35, 25), (35, 60), (70, 95));
+        Assert.Equal(CurveCalculator.FailsafeSpeed, _calc.CalculateSpeed(42, duplicate));
+        var invalid = Profile(CurveType.Spline, (20, 10), (double.NaN, 45), (55, 85));
+        Assert.Equal(CurveCalculator.FailsafeSpeed, _calc.CalculateSpeed(30, invalid));
+    }
+
+    [Fact]
     public void Spline_stays_within_edges_outside_points()
     {
         var profile = Profile(CurveType.Spline, (30, 20), (50, 40), (70, 100));

@@ -488,11 +488,14 @@
 
     private void StartUpdateTimer()
     {
-        updateTimer = new System.Threading.Timer(_ =>
+        updateTimer = new System.Threading.Timer(_ => InvokeAsync(RefreshOnDispatcher),
+            null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+
+        void RefreshOnDispatcher()
         {
             LoadData();
-            InvokeAsync(StateHasChanged);
-        }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+            StateHasChanged();
+        }
     }
 
     private void LoadData()

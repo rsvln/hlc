@@ -338,6 +338,11 @@ public class MqttService : BackgroundService
 
     private async Task OnMessageAsync(MqttApplicationMessageReceivedEventArgs e)
     {
+        if (e.ApplicationMessage.Retain)
+        {
+            _logger.LogWarning("Ignored retained MQTT command on {Topic}", e.ApplicationMessage.Topic);
+            return;
+        }
         var settings = _config.GetMqtt();
         if (!settings.Commands)
             return;

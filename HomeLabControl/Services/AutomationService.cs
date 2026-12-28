@@ -306,6 +306,11 @@ public class AutomationService : BackgroundService
                 var withBackup = hosts.Where(h => h.Backup != null).ToList();
                 foreach (var h in hosts.Except(withBackup))
                     Log(run, $"  {h.Name}: no backup section — skipped");
+                if (withBackup.Count == 0)
+                {
+                    Log(run, "No eligible backup targets");
+                    return false;
+                }
 
                 // Параллельно: ограничение maxParallelBackups внутри BackupManagerService
                 var jobs = await Task.WhenAll(withBackup.Select(h => _backup.RunBackupAsync(h.Name, "automation")));

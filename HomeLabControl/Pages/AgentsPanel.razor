@@ -94,14 +94,14 @@
                         {
                             <span class="text-muted">—</span>
                         }
-                        else if (revealed.Contains(host.Ip))
+                        else if (revealed.Contains(host.BaseUrl))
                         {
                             <code class="user-select-all small">@host.Agent.ApiKey</code>
-                            <button class="btn btn-sm btn-link p-0 ms-1" @onclick="() => revealed.Remove(host.Ip)">hide</button>
+                            <button class="btn btn-sm btn-link p-0 ms-1" @onclick="() => revealed.Remove(host.BaseUrl)">hide</button>
                         }
                         else
                         {
-                            <button class="btn btn-sm btn-outline-secondary py-0" @onclick="() => revealed.Add(host.Ip)">show</button>
+                            <button class="btn btn-sm btn-outline-secondary py-0" @onclick="() => revealed.Add(host.BaseUrl)">show</button>
                         }
                     </td>
                     <td class="text-end text-nowrap">

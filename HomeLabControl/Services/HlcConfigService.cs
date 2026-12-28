@@ -130,7 +130,7 @@ public class HlcConfigService : IDisposable
         => File.Exists(_configPath) ? File.ReadAllText(_configPath) : Serialize(new HlcConfig());
 
     /// <summary>Проверяет YAML и сохраняет как есть (с комментариями). Кидает исключение при ошибке разбора.</summary>
-    public async Task SaveRawYamlAsync(string yaml)
+    public async Task SaveRawYamlAsync(string yaml, string? expectedYaml = null)
     {
         var parsed = Deserialize(yaml); // ошибка — исключение, файл не трогаем
 
@@ -141,6 +141,8 @@ public class HlcConfigService : IDisposable
         await _saveLock.WaitAsync();
         try
         {
+            if (expectedYaml != null && !string.Equals(expectedYaml, ReadRawYaml(), StringComparison.Ordinal))
+                throw new InvalidOperationException("Configuration changed on disk. Copy your edits before reloading.");
             await WriteFileAsync(yaml);
             SetConfig(parsed);
         }

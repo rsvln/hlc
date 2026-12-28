@@ -335,9 +335,14 @@ public class SmartMonitorService : ISmartMonitorService
     // Disk Scanning
     // ──────────────────────────────────────────────────────────────────────────
 
+    private static string? DeviceTypeArgument(string type) =>
+        !string.IsNullOrWhiteSpace(type) && !type.Equals("auto", StringComparison.OrdinalIgnoreCase) &&
+        char.IsAsciiLetterOrDigit(type[0]) && type.All(c => char.IsAsciiLetterOrDigit(c) || ",._+-/".Contains(c))
+            ? type : null;
+
     private async Task<SmartDisk?> ScanDiskAsync(string devicePath, string deviceType)
     {
-        var (json, exitCode) = await RunSmartctlAsync($"-a -j {devicePath}");
+        var (json, exitCode) = await RunSmartctlAsync("-a -j", devicePath, DeviceTypeArgument(deviceType));
 
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -531,20 +536,28 @@ public class SmartMonitorService : ISmartMonitorService
     // Helpers
     // ──────────────────────────────────────────────────────────────────────────
 
-    private async Task<(string Output, int ExitCode)> RunSmartctlAsync(string arguments)
+    private async Task<(string Output, int ExitCode)> RunSmartctlAsync(string arguments,
+        string? devicePath = null, string? deviceType = null)
     {
         try
         {
             var psi = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = _smartctlPath,
-                Arguments = arguments,
                 // stderr не перенаправляем: непрочитанный stderr при заполнении буфера вешает процесс
                 RedirectStandardOutput = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
 
+            foreach (var arg in arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                psi.ArgumentList.Add(arg);
+            if (deviceType != null)
+            {
+                psi.ArgumentList.Add("-d");
+                psi.ArgumentList.Add(deviceType);
+            }
+            if (devicePath != null) psi.ArgumentList.Add(devicePath);
             using var process = System.Diagnostics.Process.Start(psi)!;
             using var timeout = new CancellationTokenSource(SmartctlTimeout);
             try

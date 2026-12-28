@@ -74,12 +74,13 @@ public class LinuxPowerService : IPowerService, IDisposable
             if (process == null)
                 return new PowerResponse { Success = false, Error = "Failed to start systemctl" };
 
-            var error = process.StandardError.ReadToEnd();
+            var errorTask = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(15_000))
                 return new PowerResponse { Success = true, Message = $"{action} initiated (systemctl still running)" };
 
             if (process.ExitCode != 0)
             {
+                var error = errorTask.Wait(TimeSpan.FromSeconds(1)) ? errorTask.Result : "stderr unavailable";
                 _logger.LogError("systemctl {Verb} failed with exit code {Code}: {Error}", verb, process.ExitCode, error);
                 return new PowerResponse { Success = false, Error = $"Exit code: {process.ExitCode}, Error: {error}" };
             }
