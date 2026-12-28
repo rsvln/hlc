@@ -106,9 +106,11 @@ public class AgentMonitorService : BackgroundService
 
         while (!stoppingToken.IsCancellationRequested)
         {
-            var settings = _config.GetMonitoring();
+            var delaySeconds = 15;
             try
             {
+                var settings = _config.GetMonitoring();
+                delaySeconds = Math.Clamp(settings.PollIntervalSeconds, 10, 86400);
                 var hosts = _config.GetHosts().Where(h => h.HasAgent).ToList();
                 await Task.WhenAll(hosts.Select(h => PollHostAsync(h, settings)));
 
@@ -128,7 +130,7 @@ public class AgentMonitorService : BackgroundService
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(Math.Max(10, settings.PollIntervalSeconds)), stoppingToken);
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), stoppingToken);
             }
             catch (OperationCanceledException)
             {

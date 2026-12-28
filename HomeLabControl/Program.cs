@@ -10,8 +10,9 @@ namespace HomeLabControl
     {
         public static void Main(string[] args)
         {
-            // Служба Windows стартует с cwd = C:\Windows\System32, а пути в конфиге (config/...) относительные
-            if (Microsoft.Extensions.Hosting.WindowsServices.WindowsServiceHelpers.IsWindowsService())
+            // Службы могут стартовать из System32 или /, а пути в конфиге относительные.
+            if (Microsoft.Extensions.Hosting.WindowsServices.WindowsServiceHelpers.IsWindowsService() ||
+                Microsoft.Extensions.Hosting.Systemd.SystemdHelpers.IsSystemdService())
                 Directory.SetCurrentDirectory(AppContext.BaseDirectory);
 
             CreateHostBuilder(args).Build().Run();

@@ -15,7 +15,8 @@ using HomeLabControlAgent.Models;
 /// </summary>
 public class PowerScheduler : IDisposable
 {
-    private static readonly string StateFile = Path.Combine(AppContext.BaseDirectory, "power-pending.json");
+    private readonly string StateFile;
+    private bool _disposed;
 
     private readonly ILogger _logger;
     private readonly Func<PendingPowerAction, PowerResponse> _execute;
@@ -24,7 +25,11 @@ public class PowerScheduler : IDisposable
     private PendingPowerAction? _pending;
 
     public PowerScheduler(ILogger logger, Func<PendingPowerAction, PowerResponse> execute)
+        : this(logger, execute, Path.Combine(AppContext.BaseDirectory, "power-pending.json")) { }
+
+    public PowerScheduler(ILogger logger, Func<PendingPowerAction, PowerResponse> execute, string stateFile)
     {
+        StateFile = stateFile;
         _logger = logger;
         _execute = execute;
         RestorePending();
@@ -46,8 +51,17 @@ public class PowerScheduler : IDisposable
             ExecuteAt = DateTime.UtcNow.AddSeconds(delaySeconds)
         };
 
-        Start(pending);
-        SaveState(pending);
+        lock (_lock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            try { SaveState(pending); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogError(ex, "Cannot persist scheduled power action");
+                return new PowerResponse { Error = "Failed to save scheduled action" };
+            }
+            StartLocked(pending);
+        }
 
         _logger.LogInformation("{Action} scheduled in {Delay}s", action, delaySeconds);
         return new PowerResponse
@@ -60,26 +74,21 @@ public class PowerScheduler : IDisposable
     /// <summary>Отменить запланированное действие. true — было что отменять.</summary>
     public bool Cancel()
     {
-        bool cancelled;
         lock (_lock)
         {
-            cancelled = CancelPendingLocked();
+            if (_pendingCts == null) return false;
+            File.Delete(StateFile);
+            return CancelPendingLocked();
         }
-
-        DeleteState();
-        return cancelled;
     }
 
-    private void Start(PendingPowerAction pending)
+    private void StartLocked(PendingPowerAction pending)
     {
-        CancellationTokenSource cts;
-        lock (_lock)
-        {
-            CancelPendingLocked();
-            cts = new CancellationTokenSource();
-            _pendingCts = cts;
-            _pending = pending;
-        }
+        CancelPendingLocked();
+        var cts = new CancellationTokenSource();
+        var token = cts.Token;
+        _pendingCts = cts;
+        _pending = pending;
 
         var delay = pending.ExecuteAt - DateTime.UtcNow;
         if (delay < TimeSpan.Zero)
@@ -89,7 +98,7 @@ public class PowerScheduler : IDisposable
         {
             try
             {
-                await Task.Delay(delay, cts.Token);
+                await Task.Delay(delay, token);
             }
             catch (OperationCanceledException)
             {
@@ -100,12 +109,17 @@ public class PowerScheduler : IDisposable
             {
                 if (_pendingCts != cts)
                     return;
+                // Не запускаем действие, если при перезапуске оно может выполниться повторно.
+                try { File.Delete(StateFile); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogError(ex, "Cannot clear pending power action; execution suspended");
+                    return;
+                }
+                cts.Dispose();
                 _pending = null;
                 _pendingCts = null;
             }
-
-            // Файл удаляется до выполнения: после перезагрузки действие не должно повториться
-            DeleteState();
 
             var result = _execute(pending);
             if (!result.Success)
@@ -156,7 +170,7 @@ public class PowerScheduler : IDisposable
             }
 
             _logger.LogWarning("Restoring pending {Action} at {At:u} after agent restart", pending.Action, pending.ExecuteAt);
-            Start(pending);
+            lock (_lock) StartLocked(pending);
         }
         catch (Exception ex)
         {
@@ -167,17 +181,19 @@ public class PowerScheduler : IDisposable
 
     private void SaveState(PendingPowerAction pending)
     {
+        var temp = StateFile + ".tmp";
         try
         {
-            File.WriteAllText(StateFile, JsonSerializer.Serialize(pending));
+            File.WriteAllText(temp, JsonSerializer.Serialize(pending));
+            File.Move(temp, StateFile, overwrite: true);
         }
-        catch (Exception ex)
+        finally
         {
-            _logger.LogWarning(ex, "Failed to save pending power action — it will not survive an agent restart");
+            try { File.Delete(temp); } catch (IOException) { }
         }
     }
 
-    private static void DeleteState()
+    private void DeleteState()
     {
         try { File.Delete(StateFile); } catch { /* нет файла или нет прав — не критично */ }
     }
@@ -187,8 +203,8 @@ public class PowerScheduler : IDisposable
         // При остановке агента запланированное действие остаётся в файле (восстановится при старте)
         lock (_lock)
         {
-            _pendingCts?.Cancel();
-            _pendingCts = null;
+            _disposed = true;
+            CancelPendingLocked();
         }
     }
 }

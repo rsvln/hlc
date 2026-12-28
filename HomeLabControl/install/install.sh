@@ -30,13 +30,18 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Имя службы попадает в путь unit-файла — только буквы, цифры и _ . - ; не должно начинаться с - или .
+case "$SERVICE" in
+    ''|-*|.*|*[!a-zA-Z0-9_.-]*) echo "Invalid service name: '$SERVICE' (letters, digits, _ . - only; must not start with - or .)"; exit 1 ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || { echo "Run as root: sudo sh $0 $*"; exit 1; }
 
 # Вопрос с значением по умолчанию (Enter — принять); без терминала — сразу значение по умолчанию
 ask() {
     answer=
     if [ -t 0 ]; then
-        printf '%s [%s]: ' "$1" "$2"
+        printf '%s [%s]: ' "$1" "$2" >&2
         read -r answer || answer=
     fi
     echo "${answer:-$2}"
@@ -68,11 +73,30 @@ LOCAL="$INSTALL_PATH/appsettings.Local.json"
 # ─── Удаление ────────────────────────────────────────────────────────────────
 
 if [ "$UNINSTALL" = 1 ]; then
-    systemctl disable --now "$SERVICE" 2>/dev/null || true
-    rm -f "$UNIT"
-    systemctl daemon-reload
+    # Fail closed: удаляем только выделенный каталог, подтверждённый unit-файлом службы; все проверки — до остановки, при любой ошибке ничего не удаляется
+    case "$INSTALL_PATH" in
+        /*) ;;
+        *) echo "Uninstall refused: install path must be absolute, got '$INSTALL_PATH' (pass --path /opt/hlc)"; exit 1 ;;
+    esac
+    case "/${INSTALL_PATH#/}/" in
+        *//*|*/../*|*/./*) echo "Uninstall refused: '$INSTALL_PATH' must not be / and must not contain '//', '.', '..' or a trailing slash"; exit 1 ;;
+    esac
+    case "${INSTALL_PATH#/}" in
+        */*) ;;
+        *) echo "Uninstall refused: '$INSTALL_PATH' is a top-level directory, not a dedicated HomeLabControl folder"; exit 1 ;;
+    esac
+    REAL_PATH=$(realpath "$INSTALL_PATH" 2>/dev/null) || REAL_PATH=
+    [ "${REAL_PATH:-}" = "$INSTALL_PATH" ] || { echo "Uninstall refused: '$INSTALL_PATH' is missing or not a real path without symlinks (realpath: '${REAL_PATH:-unavailable}')"; exit 1; }
+    EXPECTED_EXE="$INSTALL_PATH/$EXE"
+    [ -f "$UNIT" ] || { echo "Uninstall refused: $UNIT not found - cannot verify that '$INSTALL_PATH' belongs to service $SERVICE; remove files by hand"; exit 1; }
+    UNIT_EXE=$(sed -n 's/^ExecStart=//p' "$UNIT" | head -n 1 | sed 's/[[:space:]].*//')
+    UNIT_DIR=$(sed -n 's/^WorkingDirectory=//p' "$UNIT" | head -n 1)
+    { [ "$UNIT_EXE" = "$EXPECTED_EXE" ] && [ "$UNIT_DIR" = "$INSTALL_PATH" ] && [ -f "$EXPECTED_EXE" ]; } || { echo "Uninstall refused: service $SERVICE does not run '$EXPECTED_EXE' from '$INSTALL_PATH' (ExecStart='$UNIT_EXE', WorkingDirectory='$UNIT_DIR')"; exit 1; }
+    systemctl disable --now "$SERVICE" || { echo "ERROR: failed to stop and disable service $SERVICE - nothing removed"; exit 1; }
+    rm -f "$UNIT" || { echo "ERROR: failed to remove $UNIT"; exit 1; }
+    systemctl daemon-reload || { echo "ERROR: systemctl daemon-reload failed - run it by hand"; exit 1; }
     # Всё, кроме config/ (конфиг, пользователи, SSH-ключ деплоя) и appsettings.Local.json
-    find "$INSTALL_PATH" -mindepth 1 -maxdepth 1 ! -name config ! -name appsettings.Local.json -exec rm -rf {} +
+    find "$INSTALL_PATH" -mindepth 1 -maxdepth 1 ! -name config ! -name appsettings.Local.json -exec rm -rf {} + || { echo "ERROR: failed to remove files from $INSTALL_PATH"; exit 1; }
     echo "Service $SERVICE removed. Kept: $INSTALL_PATH/config and appsettings.Local.json (delete by hand if not needed)."
     exit 0
 fi

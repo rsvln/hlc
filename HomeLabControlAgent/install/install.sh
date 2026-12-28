@@ -29,13 +29,20 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case "$SERVICE" in
+    ''|-*|.*|*[!A-Za-z0-9_.@-]*)
+        echo "Invalid service name: $SERVICE" >&2
+        exit 1
+        ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || { echo "Run as root: sudo sh $0 $*"; exit 1; }
 
 # Вопрос с значением по умолчанию (Enter — принять); без терминала — сразу значение по умолчанию
 ask() {
     answer=
     if [ -t 0 ]; then
-        printf '%s [%s]: ' "$1" "$2"
+        printf '%s [%s]: ' "$1" "$2" >&2
         read -r answer || answer=
     fi
     echo "${answer:-$2}"
@@ -51,6 +58,10 @@ if [ -z "$INSTALL_PATH" ] && [ -f "$UNIT" ]; then
 fi
 if [ -z "$INSTALL_PATH" ]; then
     if [ "$UNINSTALL" = 1 ]; then
+        if [ -f "$UNIT" ]; then
+            echo "Cannot uninstall: WorkingDirectory missing from $UNIT" >&2
+            exit 1
+        fi
         echo "No installed service $SERVICE found - nothing to uninstall (or pass --path / --service)"
         exit 0
     fi
@@ -73,10 +84,67 @@ new_key() { head -c 32 /dev/urandom | base64 | tr -d '\n=' | tr '+/' '-_'; }
 # ─── Удаление ────────────────────────────────────────────────────────────────
 
 if [ "$UNINSTALL" = 1 ]; then
-    systemctl disable --now "$SERVICE" 2>/dev/null || true
-    rm -f "$UNIT"
-    systemctl daemon-reload
-    rm -rf "$INSTALL_PATH"
+    case "$INSTALL_PATH" in
+        /*) ;;
+        *) echo "Uninstall path must be absolute: $INSTALL_PATH" >&2; exit 1 ;;
+    esac
+    case "$INSTALL_PATH" in
+        /|//*|/bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var)
+            echo "Refusing to uninstall shared directory: $INSTALL_PATH" >&2
+            exit 1
+            ;;
+    esac
+    [ -d "$INSTALL_PATH" ] && [ ! -L "$INSTALL_PATH" ] || {
+        echo "Uninstall path is not a real directory: $INSTALL_PATH" >&2
+        exit 1
+    }
+    RESOLVED=$(realpath -e "$INSTALL_PATH" 2>/dev/null) || {
+        echo "Cannot resolve uninstall path: $INSTALL_PATH" >&2
+        exit 1
+    }
+    [ "$RESOLVED" = "$INSTALL_PATH" ] || {
+        echo "Uninstall path contains symlink or traversal: $INSTALL_PATH" >&2
+        exit 1
+    }
+    EXPECTED="$INSTALL_PATH/$EXE"
+    [ -f "$EXPECTED" ] && [ ! -L "$EXPECTED" ] && [ -x "$EXPECTED" ] || {
+        echo "Expected executable not found: $EXPECTED" >&2
+        exit 1
+    }
+    [ -f "$UNIT" ] || {
+        echo "Service unit not found: $UNIT" >&2
+        exit 1
+    }
+    UNIT_WORKDIR=$(sed -n 's/^WorkingDirectory=//p' "$UNIT")
+    UNIT_EXEC=$(sed -n 's/^ExecStart=//p' "$UNIT")
+    [ "$UNIT_WORKDIR" = "$INSTALL_PATH" ] && [ "$UNIT_EXEC" = "$EXPECTED" ] || {
+        echo "Service unit does not match $EXPECTED; refusing to uninstall" >&2
+        exit 1
+    }
+    systemctl disable --now "$SERVICE" || {
+        echo "Failed to stop/disable $SERVICE; refusing to uninstall" >&2
+        exit 1
+    }
+    rm -f "$UNIT" || {
+        echo "Failed to remove $UNIT" >&2
+        exit 1
+    }
+    [ ! -e "$UNIT" ] && [ ! -L "$UNIT" ] || {
+        echo "Failed to remove $UNIT" >&2
+        exit 1
+    }
+    systemctl daemon-reload || {
+        echo "systemctl daemon-reload failed; uninstall incomplete" >&2
+        exit 1
+    }
+    rm -rf "$INSTALL_PATH" || {
+        echo "Failed to remove $INSTALL_PATH" >&2
+        exit 1
+    }
+    [ ! -e "$INSTALL_PATH" ] && [ ! -L "$INSTALL_PATH" ] || {
+        echo "Failed to remove $INSTALL_PATH" >&2
+        exit 1
+    }
     echo "Service $SERVICE and $INSTALL_PATH removed. Remove the host from HLC: Config -> Agents -> trash icon."
     exit 0
 fi

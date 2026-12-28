@@ -27,6 +27,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+if ($Uninstall -and $ServiceName -and $ServiceName -notmatch '\A[a-zA-Z0-9_][a-zA-Z0-9_.-]*\z') {
+    throw 'Invalid service name'
+}
+
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     # Перезапуск с повышением; -NoExit — чтобы окно с результатом не закрылось
@@ -56,6 +60,9 @@ $existing = Get-CimInstance Win32_Service |
     Select-Object -First 1
 if ($existing) {
     if (-not $ServiceName) { $ServiceName = $existing.Name }
+    if ($Uninstall -and $ServiceName -notmatch '\A[a-zA-Z0-9_][a-zA-Z0-9_.-]*\z') {
+        throw 'Invalid registered service name'
+    }
     if (-not $InstallPath) { $InstallPath = Split-Path ($existing.PathName.Trim().Trim('"')) -Parent }
     Write-Host "Installed HomeLabControl found: service $ServiceName in $InstallPath"
 }
@@ -96,17 +103,52 @@ function Stop-Hlc {
 # ─── Удаление ────────────────────────────────────────────────────────────────
 
 if ($Uninstall) {
-    Stop-Hlc
-    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-        sc.exe delete $ServiceName | Out-Null
-        Write-Host "Service $ServiceName removed"
+    if (-not $existing -or $InstallPath -notmatch '^[A-Za-z]:\\' -or
+        $InstallPath -match '(^|[\\/])\.{1,2}([\\/]|$)' -or $InstallPath -match '[*?"\[\]]') {
+        throw 'A registered service and an absolute dedicated installation directory are required'
     }
+    $dir = Get-Item -LiteralPath $InstallPath -Force
+    if (-not $dir.PSIsContainer -or -not $dir.Parent -or
+        $dir.FullName -in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:SystemRoot, $env:ProgramData, $env:USERPROFILE)) {
+        throw 'Refusing to remove a shared or root directory'
+    }
+    for ($parent = $dir; $parent; $parent = $parent.Parent) {
+        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Indirect installation path' }
+    }
+    $expected = Join-Path $dir.FullName $exeName
+    $registered = $existing.PathName.Trim()
+    if ($registered -ne $expected -and $registered -ne ('"' + $expected + '"')) {
+        throw 'Service executable does not match the installation directory'
+    }
+    foreach ($file in @($expected, (Join-Path $dir.FullName 'HomeLabControl.dll'))) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Incomplete installation, leaving files intact' }
+    }
+    # Windows PowerShell может переходить по ссылкам при рекурсивном удалении.
+    function Assert-HlcRemovalTree([string]$Path) {
+        foreach ($item in Get-ChildItem -LiteralPath $Path -Force) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Indirect path in installation' }
+            if ($item.PSIsContainer) { Assert-HlcRemovalTree $item.FullName }
+        }
+    }
+    Assert-HlcRemovalTree $dir.FullName
+    Stop-Service -Name $ServiceName -ErrorAction Stop
+    $controller = Get-Service -Name $ServiceName
+    try { $controller.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) }
+    finally { $controller.Dispose() }
+    sc.exe delete $ServiceName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Service removal failed: $LASTEXITCODE" }
+    for ($i = 0; $i -lt 20; $i++) {
+        $registered = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+        if (-not $registered) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($registered) { throw 'Service still registered, leaving files intact' }
+    Write-Host "Service $ServiceName removed"
     Get-NetFirewallRule -DisplayName $firewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    if (Test-Path $InstallPath) {
-        Start-Sleep -Seconds 1
-        Get-ChildItem $InstallPath -Force | Where-Object { $_.Name -notin $keep } | Remove-Item -Recurse -Force
-        Write-Host "Program removed. Kept: $InstallPath\config and appsettings.Local.json (delete by hand if not needed)."
+    foreach ($item in Get-ChildItem -LiteralPath $dir.FullName -Force) {
+        if ($item.Name -notin $keep) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }
     }
+    Write-Host "Program removed. Kept: $InstallPath\config and appsettings.Local.json (delete by hand if not needed)."
     return
 }
 

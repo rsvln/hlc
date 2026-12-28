@@ -182,5 +182,5 @@ deploy:
       executableName: HomeLabControlAgent
   windows:
     homeLabControlAgent:
-      installPath: d:\apps\homeLabControlAgent
+      installPath: C:\Program Files\HomeLabControlAgent
       executableName: HomeLabControlAgent.exe

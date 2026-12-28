@@ -127,7 +127,7 @@ public class DeployService
         var configured = _configService.GetDeployInstallPath(AgentModule, os);
         if (!string.IsNullOrWhiteSpace(configured))
             return configured;
-        return IsWindows(os) ? @"C:\apps\homeLabControlAgent" : "/srv/homeLabControlAgent";
+        return IsWindows(os) ? @"C:\Program Files\HomeLabControlAgent" : "/srv/homeLabControlAgent";
     }
 
     private string GetExecutableName(string os)
@@ -241,6 +241,7 @@ public class DeployService
     {
         result ??= new DeployResult();
         var windows = IsWindows(req.Os);
+        Func<Task<string>>? recover = null;
 
         try
         {
@@ -250,9 +251,11 @@ public class DeployService
             if (string.IsNullOrEmpty(sourcePath) || !Directory.Exists(sourcePath))
                 throw new InvalidOperationException($"Agent build not found: {sourcePath}");
 
-            var installPath = string.IsNullOrWhiteSpace(req.InstallPath) ? GetDefaultInstallPath(req.Os) : req.InstallPath.Trim();
+            var installPath = (string.IsNullOrWhiteSpace(req.InstallPath) ? GetDefaultInstallPath(req.Os) : req.InstallPath.Trim())
+                .TrimEnd(windows ? '\\' : '/');
             var serviceName = string.IsNullOrWhiteSpace(req.ServiceName) ? DefaultServiceName : req.ServiceName.Trim();
             var executableName = GetExecutableName(req.Os);
+            ValidateTarget(installPath, serviceName, executableName, windows);
 
             result.AddLog($"Source: {sourcePath} (agent v{GetAvailableVersion(req.Os) ?? "?"})");
             result.AddLog($"Target: {req.SshUser}@{req.Ip}:{req.SshPort} → {installPath} ({req.Os})");
@@ -268,23 +271,35 @@ public class DeployService
             InstallHlcPublicKey(ssh, windows, result);
 
             // 2. Остановить службу (файлы заняты процессом)
+            var wasRunning = windows
+                ? RunPowerShell(ssh, $"$ErrorActionPreference='Stop'; $s=Get-CimInstance Win32_Service -Filter \"Name='{serviceName}'\"; " +
+                    $"if ($s -and $s.PathName.Trim().Trim([char]34) -ne '{installPath}\\{executableName}') {{ throw 'Existing service path differs from installPath' }}; " +
+                    "if ($s.State -eq 'Running') { 'HLCA_RUNNING' }", result, true).Contains("HLCA_RUNNING")
+                : Run(ssh, $"if systemctl is-active --quiet {serviceName}; then echo HLCA_RUNNING; fi", result, true).Contains("HLCA_RUNNING");
+            var hasBackup = false;
+            async Task<string> Restore() => await RecoverAsync(hasBackup,
+                restore => RollbackAsync(connection, windows, installPath, serviceName, result, restore),
+                async () => (await WaitForAgentAsync(req.Ip, req.AgentPort, result))?.State == AgentState.Online);
+            if (wasRunning) recover = Restore;
             if (windows)
             {
                 // Процесс может пережить Stop-Service на несколько секунд и держать файлы — ждём, затем добиваем
-                RunPowerShell(ssh, $"Stop-Service -Name '{serviceName}' -Force -ErrorAction SilentlyContinue; " +
-                                   "Get-Process ShutdownDialog -ErrorAction SilentlyContinue | Stop-Process -Force; " +
+                RunPowerShell(ssh, $"$ErrorActionPreference='Stop'; if (Get-Service -Name '{serviceName}' -ErrorAction SilentlyContinue) {{ Stop-Service -Name '{serviceName}' -Force }}; " +
+                                   $"Get-Process ShutdownDialog -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like '{installPath}\\*' }} | Stop-Process -Force; " +
                                    $"for ($i = 0; $i -lt 10; $i++) {{ $p = Get-Process HomeLabControlAgent -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like '{installPath.TrimEnd('\\')}\\*' }}; if (-not $p) {{ break }}; Start-Sleep -Seconds 1 }}; " +
-                                   "if ($p) { $p | Stop-Process -Force; Start-Sleep -Seconds 1 }", result);
-                RunPowerShell(ssh, $"New-Item -ItemType Directory -Path '{installPath}' -Force | Out-Null", result);
+                                   "if ($p) { $p | Stop-Process -Force; Start-Sleep -Seconds 1 }", result, true);
+                RunPowerShell(ssh, $"$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Path '{installPath}' -Force | Out-Null", result, true);
             }
             else
             {
-                Run(ssh, $"systemctl stop {serviceName} 2>/dev/null || true", result);
-                Run(ssh, $"mkdir -p '{installPath}'", result);
+                if (wasRunning) Run(ssh, $"systemctl stop {serviceName}", result, true);
+                Run(ssh, $"mkdir -p '{installPath}'", result, true);
             }
 
             // 2b. Копия текущей версии — для отката, если обновлённый агент не поднимется
-            var hasBackup = BackupCurrentVersion(ssh, windows, installPath, executableName, result);
+            hasBackup = BackupCurrentVersion(ssh, windows, installPath, executableName, result);
+            if (hasBackup) recover = Restore;
+            else if (wasRunning) throw new InvalidOperationException("Running agent found but its installation could not be backed up. Check installPath.");
 
             // 3. Пакет: один архив вместо сотен файлов по SFTP
             var packagePath = CreatePackage(sourcePath, result);
@@ -355,14 +370,8 @@ public class DeployService
                 ? $"Agent v{status!.Version} is running on {req.Ip}:{req.AgentPort}"
                 : $"Deployed, but agent is not healthy yet: {status?.StateText ?? "no response"}";
 
-            // 8. Не поднялся вовсе (не отвечает) — возвращаем предыдущую версию
-            if (hasBackup && status?.State is null or AgentState.Offline or AgentState.Unknown)
-            {
-                await RollbackAsync(connection, windows, installPath, serviceName, result);
-                var after = await WaitForAgentAsync(req.Ip, req.AgentPort, result);
-                result.Success = false;
-                result.Message = $"New version did not start — rolled back to the previous one ({after?.StateText ?? "no response"})";
-            }
+            if (!result.Success && hasBackup)
+                throw new InvalidOperationException(result.Message);
         }
         catch (Exception ex)
         {
@@ -370,6 +379,12 @@ public class DeployService
             result.Success = false;
             result.Message = ex.Message;
             result.AddLog($"ERROR: {ex.Message}");
+            if (recover != null)
+            {
+                var recovery = await recover();
+                result.Message += " " + recovery;
+                result.AddLog(recovery);
+            }
         }
 
         return result;
@@ -426,6 +441,8 @@ public class DeployService
             {
                 var req = CreateUpdateRequest(host);
                 Validate(req);
+                var exe = GetExecutableName(req.Os);
+                ValidateTarget(req.InstallPath, req.ServiceName, exe, IsWindows(req.Os));
                 var connection = CreateConnectionInfo(req.Ip, req.SshPort, req.SshUser, sshPassword);
 
                 using var ssh = new SshClient(connection);
@@ -434,15 +451,23 @@ public class DeployService
 
                 if (IsWindows(req.Os))
                 {
-                    RunPowerShell(ssh, $"Stop-Service -Name '{req.ServiceName}' -Force -ErrorAction SilentlyContinue; " +
-                                       $"sc.exe delete '{req.ServiceName}' | Out-Null; Start-Sleep -Seconds 2; " +
-                                       $"Remove-Item -Recurse -Force '{req.InstallPath}' -ErrorAction SilentlyContinue", result);
+                    RunPowerShell(ssh, "$ErrorActionPreference='Stop'; " +
+                        $"$dir=Get-Item -LiteralPath '{req.InstallPath}'; $exe=Join-Path $dir.FullName '{exe}'; " +
+                        "for ($p=$dir; $p; $p=$p.Parent) { if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Indirect path' } }; " +
+                        $"$s=Get-CimInstance Win32_Service -Filter \"Name='{req.ServiceName}'\"; " +
+                        "if (!$s -or $s.PathName.Trim().Trim([char]34) -ne $exe -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Agent path mismatch' }; " +
+                        $"Stop-Service -Name '{req.ServiceName}' -Force; sc.exe delete '{req.ServiceName}' | Out-Null; " +
+                        "if ($LASTEXITCODE) { throw 'Service removal failed' }; " +
+                        $"if (Get-CimInstance Win32_Service -Filter \"Name='{req.ServiceName}'\") {{ throw 'Service still registered' }}; " +
+                        "Remove-Item -LiteralPath $dir.FullName -Recurse -Force", result, true);
                 }
                 else
                 {
-                    Run(ssh, $"systemctl disable --now {req.ServiceName} 2>/dev/null; " +
-                             $"rm -f /etc/systemd/system/{req.ServiceName}.service; systemctl daemon-reload; " +
-                             $"rm -rf '{req.InstallPath}'", result);
+                    Run(ssh, $"test \"$(realpath '{req.InstallPath}')\" = '{req.InstallPath}' && test -f '{req.InstallPath}/{exe}' && " +
+                             $"grep -Fxq 'ExecStart={req.InstallPath}/{exe}' /etc/systemd/system/{req.ServiceName}.service && " +
+                             $"systemctl disable --now {req.ServiceName} && " +
+                             $"rm /etc/systemd/system/{req.ServiceName}.service && systemctl daemon-reload && " +
+                             $"test \"$(systemctl show -p LoadState --value {req.ServiceName})\" = not-found && rm -rf '{req.InstallPath}'", result, true);
                 }
 
                 ssh.Disconnect();
@@ -500,6 +525,32 @@ public class DeployService
             throw new ArgumentException("Invalid host name");
     }
 
+    internal static void ValidateTarget(string path, string service, string exe, bool windows)
+    {
+        if (!(windows ? WindowsPathRx : LinuxPathRx).IsMatch(path) ||
+            !ServiceRx.IsMatch(service) || !ServiceRx.IsMatch(exe) ||
+            service.StartsWith('-') || service is "." or ".." || exe is "." or ".." ||
+            path.Any(char.IsControl) || service.Any(char.IsControl) || exe.Any(char.IsControl))
+            throw new ArgumentException("Invalid agent target");
+        var parts = path[(windows ? 3 : 1)..].Split(windows ? '\\' : '/');
+        if (parts.Any(p => string.IsNullOrWhiteSpace(p) || p is "." or ".." ||
+            windows && (p.EndsWith('.') || p.EndsWith(' '))) ||
+            parts.Length == 1 && !parts[0].Contains("hlc", StringComparison.OrdinalIgnoreCase) &&
+            !parts[0].Contains("homelab", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("A dedicated agent directory is required");
+    }
+
+    internal static async Task<string> RecoverAsync(bool backup, Func<bool, Task> recover, Func<Task<bool>> healthy)
+    {
+        try
+        {
+            await recover(backup);
+            if (!await healthy()) return "Recovery unconfirmed: agent health check failed.";
+            return backup ? "Previous version restored and online." : "Existing service restarted and online.";
+        }
+        catch (Exception ex) { return $"Recovery failed: {ex.Message}"; }
+    }
+
     private static string PrevPath(string installPath, bool windows)
         => (windows ? installPath.TrimEnd('\\') : installPath.TrimEnd('/')) + ".prev";
 
@@ -512,15 +563,15 @@ public class DeployService
         if (windows)
         {
             output = RunPowerShell(ssh,
-                $"if (Test-Path '{installPath.TrimEnd('\\')}\\{executableName}') {{ " +
-                $"Remove-Item '{prev}' -Recurse -Force -ErrorAction SilentlyContinue; " +
+                $"$ErrorActionPreference='Stop'; if (Test-Path '{installPath.TrimEnd('\\')}\\{executableName}') {{ " +
+                $"if (Test-Path '{prev}') {{ if (!(Test-Path '{prev}\\{executableName}' -PathType Leaf)) {{ throw 'Unknown backup directory' }}; Remove-Item '{prev}' -Recurse -Force }}; " +
                 $"Copy-Item '{installPath}' '{prev}' -Recurse; 'HLCA_BACKUP_OK' }}",
                 result, throwOnError: true);
         }
         else
         {
             output = Run(ssh,
-                $"rm -rf '{prev}' && if [ -e '{installPath}/{executableName}' ]; then cp -a '{installPath}' '{prev}' && echo HLCA_BACKUP_OK; fi",
+                $"if [ -f '{installPath}/{executableName}' ]; then ( [ ! -e '{prev}' ] || [ -f '{prev}/{executableName}' ] ) && rm -rf '{prev}' && cp -a '{installPath}' '{prev}' && echo HLCA_BACKUP_OK; fi",
                 result, throwOnError: true);
         }
 
@@ -529,33 +580,34 @@ public class DeployService
         return ok;
     }
 
-    private async Task RollbackAsync(Renci.SshNet.ConnectionInfo connection, bool windows, string installPath, string serviceName, DeployResult result)
+    private async Task RollbackAsync(Renci.SshNet.ConnectionInfo connection, bool windows, string installPath, string serviceName, DeployResult result, bool restoreFiles)
     {
-        result.AddLog("ROLLBACK: agent did not start, restoring the previous version");
+        result.AddLog(restoreFiles ? "Restoring previous agent" : "Restarting existing service");
         var prev = PrevPath(installPath, windows);
 
         using var ssh = new SshClient(connection);
         await Task.Run(() => ssh.Connect());
 
-        if (windows)
+        if (restoreFiles && windows)
         {
-            // Процесс может пережить Stop-Service на несколько секунд и держать файлы: тогда Remove-Item удаляет
-            // не всё, а Move-Item вкладывает .prev внутрь недоудалённого каталога. Поэтому — добить процесс,
-            // проверить, что каталога больше нет, и только потом возвращать .prev.
             RunPowerShell(ssh,
-                $"Stop-Service -Name '{serviceName}' -Force -ErrorAction SilentlyContinue; " +
+                $"$ErrorActionPreference='Stop'; if (!(Test-Path '{prev}' -PathType Container)) {{ throw 'Missing backup' }}; Stop-Service -Name '{serviceName}' -Force; " +
                 $"for ($i = 0; $i -lt 10; $i++) {{ $p = Get-Process HomeLabControlAgent, ShutdownDialog -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like '{installPath.TrimEnd('\\')}\\*' }}; if (-not $p) {{ break }}; Start-Sleep -Seconds 1 }}; " +
                 "if ($p) { $p | Stop-Process -Force; Start-Sleep -Seconds 1 }; " +
                 $"for ($i = 0; $i -lt 5 -and (Test-Path '{installPath}'); $i++) {{ Remove-Item '{installPath}' -Recurse -Force -ErrorAction SilentlyContinue; if (Test-Path '{installPath}') {{ Start-Sleep -Seconds 2 }} }}; " +
                 $"if (Test-Path '{installPath}') {{ 'ROLLBACK FAILED: {installPath} is locked, previous version kept in {prev}'; exit 1 }}; " +
-                $"Move-Item '{prev}' '{installPath}'; Start-Service -Name '{serviceName}'; (Get-Service -Name '{serviceName}').Status", result);
+                $"Copy-Item -LiteralPath '{prev}' -Destination '{installPath}' -Recurse", result, true);
         }
-        else
+        else if (restoreFiles)
         {
-            Run(ssh,
-                $"systemctl stop {serviceName} 2>/dev/null; rm -rf '{installPath}' && mv '{prev}' '{installPath}' && systemctl start {serviceName}; " +
-                $"systemctl is-active {serviceName}", result);
+            Run(ssh, $"test -d '{prev}' && systemctl stop {serviceName} && rm -rf '{installPath}' && cp -a '{prev}' '{installPath}'", result, true);
         }
+
+        if (windows)
+            RunPowerShell(ssh, $"$ErrorActionPreference='Stop'; Start-Service -Name '{serviceName}'; " +
+                $"(Get-Service -Name '{serviceName}').WaitForStatus('Running',[TimeSpan]::FromSeconds(60))", result, true);
+        else
+            Run(ssh, $"systemctl start {serviceName} && systemctl is-active {serviceName}", result, true);
 
         ssh.Disconnect();
     }
@@ -611,20 +663,22 @@ WantedBy=multi-user.target
         unit = unit.Replace("\r\n", "\n");
         Run(ssh, $"cat > /etc/systemd/system/{serviceName}.service <<'HLCA_UNIT'\n{unit}HLCA_UNIT", result, throwOnError: true);
         Run(ssh, $"systemctl daemon-reload && systemctl enable {serviceName} && systemctl restart {serviceName}", result, throwOnError: true);
-        Run(ssh, $"systemctl is-active {serviceName}", result);
+        Run(ssh, $"systemctl is-active {serviceName}", result, true);
     }
 
     private static void InstallWindowsService(SshClient ssh, string serviceName, string executablePath, DeployResult result)
     {
         // sc.exe требует пробел после "binPath=", "start=" и т.п.
         RunPowerShell(ssh,
-            $"if (Get-Service -Name '{serviceName}' -ErrorAction SilentlyContinue) {{ " +
-            $"  sc.exe config '{serviceName}' binPath= '\"{executablePath}\"' start= auto | Out-Null " +
+            $"$ErrorActionPreference='Stop'; $image=[char]34+'{executablePath}'+[char]34; " +
+            $"$svc=Get-CimInstance Win32_Service -Filter \"Name='{serviceName}'\"; if ($svc) {{ " +
+            "  $r=Invoke-CimMethod -InputObject $svc -MethodName Change -Arguments @{PathName=$image;StartMode='Automatic'}; if ($r.ReturnValue) { throw 'Service change failed' } " +
             "} else { " +
-            $"  sc.exe create '{serviceName}' binPath= '\"{executablePath}\"' start= auto DisplayName= 'HomeLab Control Agent' | Out-Null " +
+            $"  New-Service -Name '{serviceName}' -BinaryPathName $image -StartupType Automatic -DisplayName 'HomeLab Control Agent' | Out-Null " +
             "}; " +
             $"sc.exe failure '{serviceName}' reset= 86400 actions= restart/10000/restart/10000/restart/10000 | Out-Null; " +
-            $"Start-Service -Name '{serviceName}'; (Get-Service -Name '{serviceName}').Status",
+            "if ($LASTEXITCODE) { throw 'Service recovery settings failed' }; " +
+            $"Start-Service -Name '{serviceName}'; (Get-Service -Name '{serviceName}').WaitForStatus('Running',[TimeSpan]::FromSeconds(60))",
             result, throwOnError: true);
     }
 

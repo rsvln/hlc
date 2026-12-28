@@ -20,7 +20,8 @@ param(
     [string]$ServiceName = '',
     [int]$Port = 0,
     [switch]$GenerateKeys,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     if ($Port -gt 0) { $arguments += @('-Port', $Port) }
     if ($GenerateKeys) { $arguments += '-GenerateKeys' }
     if ($Uninstall) { $arguments += '-Uninstall' }
+    if ($Force) { $arguments += '-Force' }
     Start-Process powershell -Verb RunAs -ArgumentList $arguments
     return
 }
@@ -47,6 +49,56 @@ function Read-Default([string]$Prompt, [string]$Default) {
 }
 
 $exeName = 'HomeLabControlAgent.exe'
+
+# ─── Вспомогательные функции ─────────────────────────────────────────────────
+
+# Проверка: путь - канонический каталог агента, совпадающий с exe службы
+function Test-OwnedAgentDir {
+    param([string]$DirPath, [string]$SvcPathName, [string]$ExeName)
+    if ([string]::IsNullOrWhiteSpace($DirPath)) { return $false }
+    # Отклонить пустое, корень диска, только имя диска, UNC-корень
+    if ($DirPath -match '^\\\\$' -or $DirPath -match '^[A-Za-z]:\\?$' -or $DirPath -match '^\\\\[^\\]+$') { return $false }
+    # Отклонить пути с репarse-точками (симлинки, junctions) - проверить каждый компонент
+    $current = $DirPath
+    while ($current) {
+        try {
+            $item = Get-Item $current -Force -ErrorAction Stop
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $false }
+        } catch { return $false }
+        $parent = Split-Path $current -Parent
+        if (-not $parent -or $parent -eq $current) { break }
+        $current = $parent
+    }
+    # Канонический полный путь
+    $canon = $null
+    try { $canon = [System.IO.Path]::GetFullPath($DirPath).TrimEnd('\') } catch { return $false }
+    if (-not $canon) { return $false }
+    # Отклонить корень диска или UNC-корень после нормализации
+    if ($canon -match '^[A-Za-z]:$' -or $canon -match '^\\\\[^\\]+$') { return $false }
+    # Извлечь исполняемый файл из PathName службы (в кавычках или без)
+    $svcDir = $null
+    $svcExeBase = $null
+    if ($SvcPathName) {
+        $trimmed = $SvcPathName.Trim()
+        if ($trimmed -match '^"([^"]+)"') {
+            $svcExe = $Matches[1]
+        } else {
+            $svcExe = ($trimmed -split '\s+')[0]
+        }
+        $svcExeBase = [System.IO.Path]::GetFileName($svcExe)
+        $svcDir = [System.IO.Path]::GetDirectoryName($svcExe)
+        if ($svcDir) { $svcDir = $svcDir.TrimEnd('\') }
+    }
+    # PathName обязателен и должен парситься
+    if (-not $svcExeBase -or -not $svcDir) { return $false }
+    # Exe должен быть HomeLabControlAgent.exe
+    if ($svcExeBase -ne $ExeName) { return $false }
+    # Каталог службы должен совпадать с каноническим InstallPath (case-insensitive)
+    if ($svcDir -ine $canon) { return $false }
+    return $true
+}
+
+# ─── Определение существующего агента ────────────────────────────────────────
 
 # Уже установленный агент: служба с этим именем или любая служба, запускающая HomeLabControlAgent.exe
 $existing = Get-CimInstance Win32_Service |
@@ -63,9 +115,9 @@ if (-not $InstallPath) {
         Write-Host 'No installed homeLabControlAgent found - nothing to uninstall (or pass -InstallPath / -ServiceName)'
         return
     }
-    # Новая установка: путь и порт спрашиваем, Enter — значение по умолчанию (D:\apps, если есть диск D:, иначе C:\apps)
-    $hasD = [IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -eq 'D:\' -and $_.DriveType -eq 'Fixed' }
-    $defaultPath = if ($hasD) { 'D:\apps\homeLabControlAgent' } else { 'C:\apps\homeLabControlAgent' }
+    # Новая установка: ProgramFiles\HomeLabControlAgent по умолчанию
+    $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $defaultPath = Join-Path $pf 'HomeLabControlAgent'
     $InstallPath = Read-Default 'Install path' $defaultPath
     if ($Port -le 0) {
         $answer = Read-Default 'Port' '8117'
@@ -103,12 +155,51 @@ function Stop-Agent {
 # ─── Удаление ────────────────────────────────────────────────────────────────
 
 if ($Uninstall) {
-    Stop-Agent
-    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-        sc.exe delete $ServiceName | Out-Null
-        Write-Host "Service $ServiceName removed"
+    # ─── Валидация каталога перед любым разрушающим действием ─────────────
+    $svcObj = Get-CimInstance Win32_Service -Filter "Name='$($ServiceName -replace "'","''")'" -ErrorAction SilentlyContinue
+    if (-not $svcObj) {
+        Write-Host "Service $ServiceName not found - nothing to uninstall"
+        return
     }
+    $svcPathName = $svcObj.PathName
+    if (-not (Test-OwnedAgentDir -DirPath $InstallPath -SvcPathName $svcPathName -ExeName $exeName)) {
+        Write-Host 'ERROR: InstallPath does not match the service exe path or is not a canonical owned agent directory.' -ForegroundColor Red
+        Write-Host '  Rejecting roots, parent dirs, reparse paths and mismatches.' -ForegroundColor Red
+        return
+    }
+    # Отклонить wildcard-символы в пути
+    if ($InstallPath -match '[\*\?\[\]]') {
+        Write-Host 'ERROR: InstallPath contains wildcard characters.' -ForegroundColor Red
+        return
+    }
+
+    Stop-Agent
+
+    # ─── Удаление службы с проверкой ──────────────────────────────────────
+    if ($svcObj) {
+        sc.exe delete $ServiceName | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "ERROR: sc.exe delete returned $LASTEXITCODE" -ForegroundColor Red
+            return
+        }
+        # Дождаться реального удаления службы
+        $svcGone = $false
+        for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Milliseconds 500
+            if (-not (Get-CimInstance Win32_Service -Filter "Name='$($ServiceName -replace "'","''")'" -ErrorAction SilentlyContinue)) {
+                $svcGone = $true; break
+            }
+        }
+        if (-not $svcGone) {
+            Write-Host "ERROR: Service $ServiceName still present after delete" -ForegroundColor Red
+            return
+        }
+        Write-Host "Service $ServiceName removed (verified absent)"
+    }
+
     Get-NetFirewallRule -DisplayName $firewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+
+    # ─── Удаление каталога только после подтверждения отсутствия службы ───
     if (Test-Path $InstallPath) {
         Start-Sleep -Seconds 1
         Remove-Item $InstallPath -Recurse -Force
@@ -188,31 +279,58 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 else {
     sc.exe create $ServiceName binPath= "`"$exe`"" start= auto DisplayName= 'HomeLab Control Agent' | Out-Null
 }
+if ($LASTEXITCODE -ne 0) {
+    throw "sc.exe create/config failed with exit code $LASTEXITCODE"
+}
 sc.exe failure $ServiceName reset= 86400 actions= restart/10000/restart/10000/restart/10000 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "sc.exe failure failed with exit code $LASTEXITCODE"
+}
 
 Get-NetFirewallRule -DisplayName $firewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 New-NetFirewallRule -DisplayName $firewallRule -Direction Inbound -Protocol TCP -LocalPort $servicePort -Action Allow | Out-Null
 
 Start-Service -Name $ServiceName
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "WARNING: Start-Service returned $LASTEXITCODE" -ForegroundColor Yellow
+}
 
 # ─── Проверка ────────────────────────────────────────────────────────────────
 
+# Проверка фактического состояния службы
+$svcState = 'Unknown'
+for ($i = 0; $i -lt 15; $i++) {
+    Start-Sleep -Seconds 1
+    $svcObj = Get-CimInstance Win32_Service -Filter "Name='$($ServiceName -replace "'","''")'" -ErrorAction SilentlyContinue
+    if ($svcObj) {
+        $svcState = $svcObj.State
+        if ($svcState -eq 'Running') { break }
+    }
+}
+
+# HTTP-проверка с таймаутом
 $info = $null
 for ($i = 0; $i -lt 15 -and -not $info; $i++) {
     Start-Sleep -Seconds 1
-    try { $info = Invoke-RestMethod "http://localhost:$servicePort/api/agent/info" -TimeoutSec 2 } catch { }
+    try { $info = Invoke-RestMethod "http://localhost:$servicePort/api/agent/info" -TimeoutSec 5 } catch { }
 }
 
 Write-Host ''
+if ($svcState -eq 'Running') {
+    Write-Host "Service $ServiceName state: Running" -ForegroundColor Green
+}
+else {
+    Write-Host "Service $ServiceName state: $svcState" -ForegroundColor Yellow
+}
 if ($info) {
     Write-Host "Agent v$($info.version) is running: http://$($env:COMPUTERNAME):$servicePort (Swagger)" -ForegroundColor Green
 }
 else {
-    Write-Host "Service started, but the agent does not answer on port $servicePort - see Event Viewer -> Application" -ForegroundColor Yellow
+    Write-Host "Agent does not answer on port $servicePort - see Event Viewer -> Application" -ForegroundColor Yellow
 }
 
 $keys = if ($local -and $local.Auth) { $local.Auth.ApiKeys } else { $null }
 if (-not $keys) { return }
 Write-Host ''
-Write-Host "API key: $($keys.homelabcontrol)"
+Write-Host 'API key: configured (see appsettings.Local.json)'
 Write-Host '  -> HLC: Config -> Agents -> Add existing; HA: rest_command header X-Api-Key'
